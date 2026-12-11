@@ -22,6 +22,9 @@ concurrency:
 
 jobs:
   update-translations:
+    # Upstream's publishing (DockerHub, a self-hosted ARM runner, Discord):
+    # never on a fork, which has none of them. Forks build with fork-image.yml.
+    if: github.repository == 'crocodilestick/Calibre-Web-Automated'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
