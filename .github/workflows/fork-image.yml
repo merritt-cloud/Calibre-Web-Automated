@@ -1,0 +1,82 @@
+name: Fork image (GHCR)
+# The fork's own image, for the homelab that runs it: ghcr.io/<owner>/calibre-web-automated,
+# tagged sha-<7 hex> and, for a tag push, the tag (v4.0.8-fork.1 and so on).
+# Upstream's build workflows publish to DockerHub and build arm64 on a
+# self-hosted runner; a fork has neither, so they are skipped here (their
+# jobs check github.repository) and this one builds amd64 only, the
+# homelab's architecture, signing in to GHCR with the workflow's own token.
+#
+# A new GHCR package is private: after the first build, make it public in the
+# package's settings, because the homelab pulls it with no login.
+
+on:
+  push:
+    tags:
+      - 'v*-fork.*'
+  workflow_dispatch:
+
+permissions: read-all
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/calibre-web-automated
+
+jobs:
+  build-and-push:
+    if: github.repository != 'crocodilestick/Calibre-Web-Automated'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha
+            type=ref,event=tag
+
+      - name: Version baked into the image
+        # CWA shows it on its About page and compares it with upstream's
+        # latest release only to offer an update notice.
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]]; then
+            echo "CWA_VERSION=$REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "CWA_VERSION=fork-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_DATE=${{ github.event.repository.updated_at }}
+            VERSION=${{ env.CWA_VERSION }}
+
+      - name: Digest to pin
+        run: echo "Pushed ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"

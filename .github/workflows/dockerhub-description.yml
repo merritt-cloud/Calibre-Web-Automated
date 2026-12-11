@@ -11,6 +11,9 @@ on:
   workflow_dispatch:
 jobs:
   dockerHubDescription:
+    # Upstream's publishing (DockerHub, a self-hosted ARM runner, Discord):
+    # never on a fork, which has none of them. Forks build with fork-image.yml.
+    if: github.repository == 'crocodilestick/Calibre-Web-Automated'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
