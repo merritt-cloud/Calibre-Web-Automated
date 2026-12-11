@@ -7,6 +7,7 @@
 import atexit
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,47 @@ import fcntl
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+
+# ── Hardcover id in an ingest file's name ─────────────────────────────────
+# Shelfmark (when asked to) ends the name of a file it downloads for a book
+# requested from Hardcover with " [hardcover-id N]", N being Hardcover's book
+# id. The book is imported with that identifier, so the metadata fetch can
+# look it up exactly (cps/metadata_helper.py), and the tag never reaches the
+# book: Calibre takes the title and author of a file without metadata from
+# its name, so conversion and import see a name without the tag.
+HARDCOVER_NAME_TAG = re.compile(r" \[hardcover-id ([0-9]{1,12})\]$")
+
+
+def split_hardcover_tag(stem: str) -> tuple[str, str | None]:
+    """(stem without the tag, the id) or (stem, None) when there is no tag.
+    A stem that is nothing but the tag is left alone."""
+    match = HARDCOVER_NAME_TAG.search(stem)
+    if not match:
+        return stem, None
+    clean = stem[:match.start()].rstrip()
+    if not clean:
+        return stem, None
+    return clean, match.group(1)
+
+
+def untagged_name(filename: str) -> str:
+    stem, ext = os.path.splitext(filename)
+    return split_hardcover_tag(stem)[0] + ext
+
+
+def shorten_ingest_name(filename: str, max_length: int) -> str:
+    """The name cut to max_length characters, from the end of the title part:
+    a hardcover-id tag is kept whole."""
+    name, ext = os.path.splitext(filename)
+    allowed_len = max_length - len(ext)
+    if len(name) <= allowed_len:
+        return filename
+    clean, hardcover_id = split_hardcover_tag(name)
+    if hardcover_id is None:
+        return name[:allowed_len] + ext
+    tag = f" [hardcover-id {hardcover_id}]"
+    return clean[:max(allowed_len - len(tag), 1)].rstrip() + tag + ext
+
 
 # ── Lazy-initialization sentinels ──────────────────────────────────────────
 # Heavy modules (GDrive sync, auto-send, metadata fetch, audiobook support,
@@ -722,6 +764,25 @@ class NewBookProcessor:
             print(f"[ingest-processor]: ERROR - Failed to backup '{input_file}' to '{output_path}': {e}")
 
 
+    def name_hardcover_id(self) -> str | None:
+        """The Hardcover book id at the end of the ingest file's name, if any."""
+        return split_hardcover_tag(Path(self.filepath).stem)[1]
+
+    def conversion_source(self) -> str:
+        """The file to convert: the ingest file itself, or, when its name ends
+        with a hardcover-id tag, a copy without the tag in the temp folder,
+        because ebook-convert names a book without metadata after its file.
+        The ingest file is never renamed: the watcher would take the new name
+        for a new book."""
+        clean_name = untagged_name(os.path.basename(self.filepath))
+        if clean_name == os.path.basename(self.filepath):
+            return self.filepath
+        source_dir = Path(self.tmp_conversion_dir) / "source"
+        source_dir.mkdir(parents=True, exist_ok=True)
+        clean_path = source_dir / clean_name
+        shutil.copy2(self.filepath, clean_path)
+        return str(clean_path)
+
     def convert_book(self, end_format=None) -> tuple[bool, str]:
         """Uses the following terminal command to convert the books provided using the calibre converter tool:\n\n--- ebook-convert myfile.input_format myfile.output_format\n\nAnd then saves the resulting files to the calibre-web import folder."""
         print(f"[ingest-processor]: Starting conversion process for {self.filename}...", flush=True)
@@ -731,11 +792,12 @@ class NewBookProcessor:
         if end_format == None:
             end_format = self.target_format # If end_format isn't given, the file is converted to the target format specified in the CWA Settings page
 
-        original_filepath = Path(self.filepath)
+        source_filepath = self.conversion_source()
+        original_filepath = Path(source_filepath)
         target_filepath = f"{self.tmp_conversion_dir}{original_filepath.stem}.{end_format}"
         try:
             t_convert_book_start = time.time()
-            subprocess.run(['ebook-convert', self.filepath, target_filepath], env=self.calibre_env, check=True)
+            subprocess.run(['ebook-convert', source_filepath, target_filepath], env=self.calibre_env, check=True)
             t_convert_book_end = time.time()
             time_book_conversion = t_convert_book_end - t_convert_book_start
             print(f"\n[ingest-processor]: END_CON: Conversion of {self.filename} complete in {time_book_conversion:.2f} seconds.\n", flush=True)
@@ -892,8 +954,12 @@ class NewBookProcessor:
             self.backup(self.filepath, backup_type="failed") # Backup original file
             return
 
-        # Stage file for import
-        staged_path = Path(self.staging_dir) / source_path.name
+        # Stage file for import, under a name without a hardcover-id tag
+        staged_path = Path(self.staging_dir) / untagged_name(source_path.name)
+        hardcover_id = self.name_hardcover_id()
+        identifier_args = ["--identifier", f"hardcover-id:{hardcover_id}"] if hardcover_id else []
+        if hardcover_id:
+            print(f"[ingest-processor] {self.filename} is tagged hardcover-id {hardcover_id}; importing with it", flush=True)
         try:
             shutil.copy2(source_path, staged_path)
         except Exception as e:
@@ -904,7 +970,8 @@ class NewBookProcessor:
         try:
             if text:
                 result = subprocess.run([
-                    "calibredb", "add", str(staged_path), "--automerge", self.cwa_settings['auto_ingest_automerge'], f"--library-path={self.library_dir}"
+                    "calibredb", "add", str(staged_path), "--automerge", self.cwa_settings['auto_ingest_automerge'], f"--library-path={self.library_dir}",
+                    *identifier_args,
                 ], env=self.calibre_env, check=True, capture_output=True, text=True)
                 added_ids = self._parse_added_book_ids((result.stdout or '') + '\n' + (result.stderr or ''))
                 if added_ids:
@@ -951,6 +1018,7 @@ class NewBookProcessor:
                 for ident in identifiers_list:
                     if isinstance(ident, str) and ":" in ident and ident.strip():
                         add_command.extend(["--identifier", ident.strip()])
+                add_command.extend(identifier_args)
 
                 result = subprocess.run(add_command, env=self.calibre_env, check=True, capture_output=True, text=True)
                 added_ids = self._parse_added_book_ids((result.stdout or '') + '\n' + (result.stderr or ''))
@@ -1377,8 +1445,6 @@ def main(filepath=None):
         # Truncates the filename if it is too long
         MAX_LENGTH = 150
         filename = os.path.basename(filepath)
-        name, ext = os.path.splitext(filename)
-        allowed_len = MAX_LENGTH - len(ext)
 
         # Ignore sidecar manifests entirely (handled when the real file is processed)
         if filename.endswith(".cwa.json") or filename.endswith(".cwa.failed.json"):
@@ -1389,8 +1455,8 @@ def main(filepath=None):
             print(f"[ingest-processor] Skipping missing ingest target: {filepath}", flush=True)
             return 0
 
-        if len(name) > allowed_len:
-            new_name = name[:allowed_len] + ext
+        new_name = shorten_ingest_name(filename, MAX_LENGTH)
+        if new_name != filename:
             new_path = os.path.join(os.path.dirname(filepath), new_name)
             os.rename(filepath, new_path)
             filepath = new_path
