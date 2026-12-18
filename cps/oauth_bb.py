@@ -52,6 +52,8 @@ from sqlalchemy.orm.exc import NoResultFound
 from .usermanagement import user_login_required
 
 from . import constants, logger, config, app, ub
+from . import oauth_auto_redirect
+from .redirect import get_redirect_location
 
 try:
     from .oauth import OAuthBackend, backend_resultcode
@@ -543,7 +545,9 @@ def bind_oauth_or_register(provider_id, provider_user_id, redirect_url, provider
             log.debug("You are now logged in as: '%s'", oauth_entry.user.name)
             flash(_("Success! You are now logged in as: %(nickname)s", nickname=oauth_entry.user.name),
                   category="success")
-            return redirect(url_for('web.index'))
+            # The page the login page was skipped for (cps/oauth_auto_redirect.py)
+            return redirect(get_redirect_location(session.pop(oauth_auto_redirect.NEXT_SESSION_KEY, None),
+                                                  'web.index'))
         elif oauth_entry:
             # bind to current user
             if current_user and current_user.is_authenticated:
@@ -1067,6 +1071,10 @@ def generic_login():
         session['oauth_linking_provider'] = str(oauthblueprints[2]['id'])
         session.modified = True
     if not oauthblueprints[2]['blueprint'].session.authorized:
+        if oauth_auto_redirect.enabled() and oauth_auto_redirect.error_waiting(session.get('_flashes')):
+            # A failed sign-in came back here: show the login page with its error
+            # rather than asking the provider again (cps/oauth_auto_redirect.py).
+            return redirect(url_for('web.login'))
         return redirect(url_for("generic.login"))
     try:
         # Here we rely on the stored token since we don't have it in args
