@@ -40,6 +40,7 @@ from .helper import check_valid_domain, check_email, check_username, \
     edit_book_read_status, valid_password
 from .pagination import Pagination
 from .redirect import get_redirect_location
+from . import oauth_auto_redirect
 from .cw_babel import get_available_locale
 from .usermanagement import login_required_if_no_ano
 from .kobo_sync_status import remove_synced_book
@@ -2194,6 +2195,29 @@ def render_login(username="", password=""):
                                  mail=config.get_mail_server_configured(), page="login")
 
 
+def _auto_redirect_to_generic_oauth():
+    """With OAUTH_AUTO_REDIRECT on, the generic provider's sign-in instead of the
+    login page (cps/oauth_auto_redirect.py says when the page still shows)."""
+    generic = oauth_bb.oauthblueprints[2] if len(oauth_bb.oauthblueprints) > 2 else None
+    if not oauth_auto_redirect.should_redirect(
+            is_enabled=oauth_auto_redirect.enabled(),
+            login_type_is_oauth=True,
+            generic_active=generic is not None and generic['id'] in oauth_bb.oauth_check,
+            args=request.args,
+            flashes=flask_session.get('_flashes', [])):
+        return None
+    next_url = oauth_auto_redirect.local_next(request.args.get('next'),
+                                              exclude_paths=(url_for('web.logout'),))
+    if next_url:
+        flask_session[oauth_auto_redirect.NEXT_SESSION_KEY] = next_url
+    else:
+        flask_session.pop(oauth_auto_redirect.NEXT_SESSION_KEY, None)
+    # Only the "please log in" notice is waiting (errors stop the redirect above);
+    # it was for the page that is now skipped.
+    flask_session.pop('_flashes', None)
+    return redirect(url_for('generic.login'))
+
+
 @web.route('/login', methods=['GET'])
 def login():
     if current_user is not None and current_user.is_authenticated:
@@ -2206,6 +2230,10 @@ def login():
         if not feature_support['oauth']:
             log.error("OAuth authentication is enabled but OAuth support is not available")
             flash(_("OAuth authentication is not properly configured. Please contact administrator."), category="error")
+        else:
+            redirect_response = _auto_redirect_to_generic_oauth()
+            if redirect_response:
+                return redirect_response
         return render_login()
 
     if config.config_login_type == constants.LOGIN_LDAP and not services.ldap:
@@ -2392,6 +2420,10 @@ def logout():
         location = None
     if location:
         return redirect(location)
+    elif oauth_auto_redirect.enabled():
+        # CWA's own page, not the provider: its session may still be alive and
+        # would sign the user straight back in.
+        return redirect(url_for('web.login', **{oauth_auto_redirect.BYPASS_ARG: 1}))
     else:
         return redirect(url_for('web.login'))
 
